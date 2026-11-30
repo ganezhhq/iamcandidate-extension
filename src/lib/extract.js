@@ -46,7 +46,14 @@ export function extractPage() {
   }
 
   /** Multi-line text (keeps paragraphs) for descriptions. */
+  const blockText = (el) => (el?.innerText ?? el?.textContent ?? "")
+    .replace(/ /g, " ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+
   const block = (selectors) => {
+    let snippet = ""
     for (const selector of selectors) {
       let el
       try {
@@ -54,14 +61,11 @@ export function extractPage() {
       } catch {
         continue
       }
-      const value = (el?.innerText ?? el?.textContent ?? "")
-        .replace(/ /g, " ")
-        .replace(/[ \t]+\n/g, "\n")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim()
+      const value = blockText(el)
       if (value.length > 40) return value
+      if (value.length > snippet.length) snippet = value
     }
-    return ""
+    return snippet
   }
 
   const meta = (name) =>
@@ -314,6 +318,18 @@ export function extractPage() {
       ".show-more-less-html__markup",
       ".description__text",
     ]).replace(/^About the job\s*/i, "")
+    if (!job.description) {
+      // LinkedIn's signed-in layouts can use generated class names.
+      for (const heading of pane.querySelectorAll('h2, h3, [role="heading"]')) {
+        if (!/^about the job$/i.test(text(heading))) continue
+        const section = heading.closest("section") ?? heading.parentElement
+        const description = blockText(section).replace(/^About the job\s*/i, "")
+        if (description) {
+          job.description = description
+          break
+        }
+      }
+    }
 
     // The signed-in UI uses hashed class names, so the rest avoids classes.
     // A link to the job itself is the title, in the top card and the list card.
@@ -471,6 +487,7 @@ export function extractPage() {
     job.jobId = path.split("/").filter(Boolean)[1] ?? ""
     job.role = pick(['[class*="_title_"]', "h1"])
     job.company = companyFromPath()
+    job.description = block(['[class*="_description_"]'])
     return job
   }
 
@@ -546,7 +563,11 @@ export function extractPage() {
   }
 
   const posting = findJobPosting()
-  fill(job, fromJsonLd(posting))
+  const structured = fromJsonLd(posting)
+  if (job.description.length <= 40 && structured.description?.length > job.description.length) {
+    job.description = structured.description
+  }
+  fill(job, structured)
 
   // Generic fallbacks for career pages without structured data.
   const jobish = /\b(jobs?|careers?|positions?|openings?|vacanc(y|ies)|apply)\b/i.test(
@@ -558,6 +579,13 @@ export function extractPage() {
     fill(job, {
       role: pick(["h1"]) || clean(meta("og:title").split(/ [|\-–] /)[0]),
       company: meta("og:site_name"),
+      description: block([
+        '[itemprop="description"]',
+        '[data-testid="job-description"]',
+        '[data-qa="job-description"]',
+        "#job-description",
+        ".job-description",
+      ]),
     })
   }
   if (!job.workMode) job.workMode = workModeFrom(job.location)

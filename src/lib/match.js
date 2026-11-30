@@ -191,8 +191,8 @@ export function totalYears(details) {
  * one more requirement once your total is known.
  */
 export function matchResume(resume, description, skills = [], myYears = 0) {
-  const job = String(description ?? "").toLowerCase()
-  if ((!resume && !skills.length) || job.length < 40) return undefined
+  const job = String(description ?? "").trim().toLowerCase()
+  if ((!resume && !skills.length) || !job) return undefined
 
   const candidates = new Map()
   for (const [name, ...terms] of SKILLS) candidates.set(name.toLowerCase(), { name, terms })

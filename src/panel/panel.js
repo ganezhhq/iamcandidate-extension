@@ -1,4 +1,4 @@
-import { api, ApiError } from "../lib/api.js"
+import { api, ApiError, originPattern } from "../lib/api.js"
 import { fillPage, focusField } from "../lib/autofill.js"
 import { WORK_MODES } from "../lib/constants.js"
 import { extractPage } from "../lib/extract.js"
@@ -128,7 +128,7 @@ async function loadResumes() {
       ? state.resumes.map((r) =>
           el("option", {
             value: r.id,
-            textContent: `${r.title}${r.version ? ` (${r.version})` : ""}${r.isDefault ? " · default" : ""}`,
+            textContent: `${r.title}${r.isDefault ? " · default" : ""}`,
           }),
         )
       : [el("option", { value: "", textContent: "No resumes in IamCandidate" })]),
@@ -162,56 +162,77 @@ async function loadDetails() {
 
 /** Reads the job on the active tab. An application form usually lacks the
  * description, so the posting read earlier in this tab fills the gaps. */
+let readVersion = 0
 async function readTab() {
+  const version = ++readVersion
   const [tab] = await chrome.tabs.query(
     pageWindowId ? { active: true, windowId: pageWindowId } : { active: true, currentWindow: true },
   )
+  if (version !== readVersion) return
   const changed = tab?.id !== state.tab?.id || tab?.url !== state.tab?.url
   state.tab = tab
   if (changed && !state.running) $("run-card").hidden = true
   setAlert($("main-error"), "")
 
   let page
-  state.readable = false
+  let readable = false
   if (tab?.id && isHttpUrl(tab.url)) {
     try {
       // Every frame: career sites often embed the posting (Greenhouse, Lever,
       // Ashby…) in an iframe, and the description lives there, not on the page.
       const results = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: extractPage })
+        .catch(() => chrome.scripting.executeScript({ target: { tabId: tab.id }, func: extractPage }))
       page = bestPage(results)
-      state.readable = true
+      readable = true
     } catch {
-      // No access to this site yet: granted on the first Autofill click.
+      // Refresh can request access to this site.
     }
   }
 
-  const here = page?.job ?? {}
-  // A heading or a one-line snippet isn't a posting: keep using the full one read earlier.
-  const fullPosting = text(here.description).length >= MIN_DESCRIPTION
-  if (page?.kind === "job" && fullPosting) await rememberJob(tab.id, { ...here, site: page.site })
-  const earlier = fullPosting ? undefined : await recallJob(tab?.id)
+  if (version !== readVersion) return
+  const here = page?.kind === "job" ? page.job : {}
+  // Keep the fuller description only when it belongs to this job.
+  const saved = page?.kind === "job" ? await recallJob(tab.id) : undefined
+  if (version !== readVersion) return
+  const earlier = samePosting(here, saved) ? saved : undefined
   const role = cleanRole(here.role)
-  // The posting's own link beats the application form's, which is often a one-off.
   const pick = (key) => here[key] || earlier?.[key] || ""
-  const description = [here.description, earlier?.description].map(text).sort((a, b) => b.length - a.length)[0] ?? ""
+  const currentDescription = text(here.description)
+  const savedDescription = text(earlier?.description)
+  const useSaved = savedDescription.length > currentDescription.length
+  const description = useSaved ? savedDescription : currentDescription
+  state.readable = readable
   state.job = {
     role: role || cleanRole(earlier?.role),
     company: pick("company"),
     location: pick("location"),
     workMode: pick("workMode"),
     jobId: pick("jobId"),
-    jobUrl: (fullPosting ? here.jobUrl : earlier?.jobUrl) || here.jobUrl || (isHttpUrl(tab?.url) ? tab.url : ""),
+    jobUrl: (useSaved ? earlier?.jobUrl : here.jobUrl) || here.jobUrl || (isHttpUrl(tab?.url) ? tab.url : ""),
     description,
     site: page?.site || earlier?.site || hostOf(tab?.url),
   }
   if (changed) closeAppliedForm()
   renderJob()
   renderMatch()
+  if (page?.kind === "job" && !useSaved && currentDescription) {
+    await rememberJob(tab.id, { ...here, site: page.site })
+  }
+  if (version !== readVersion) return
   await showStoredReport()
 }
 
-/** Shorter than this, a "description" is a heading or snippet, too little to score a resume against. */
-const MIN_DESCRIPTION = 200
+function samePosting(job, saved) {
+  if (!saved) return false
+  const host = hostOf(job.jobUrl)
+  if (host && host === hostOf(saved.jobUrl)) {
+    if (job.jobId && saved.jobId) return job.jobId === saved.jobId
+    if (job.jobUrl === saved.jobUrl) return true
+  }
+  const role = cleanRole(job.role).toLowerCase()
+  const company = text(job.company).toLowerCase()
+  return Boolean(role && company && role === cleanRole(saved.role).toLowerCase() && company === text(saved.company).toLowerCase())
+}
 
 /**
  * One reading of the page from every frame's: the top frame's, with the job
@@ -260,15 +281,18 @@ function hostOf(url) {
 function renderJob() {
   const { job, tab } = state
   const fillable = tab?.id && isHttpUrl(tab.url)
+  const hiddenUrl = tab?.id && !tab.url
   const chip = $("site-chip")
   chip.textContent = hostOf(tab?.url)
   chip.title = tab?.url ?? ""
   chip.hidden = !chip.textContent
 
-  $("job-role").textContent = job.role || (fillable ? "This page" : "Nothing to fill here")
-  $("job-meta").textContent = fillable
+  $("job-role").textContent = job.role || (fillable || hiddenUrl ? "This page" : "Nothing to fill here")
+  $("job-meta").textContent = hiddenUrl
+    ? "Open IamCandidate from the toolbar on this tab, then use Refresh."
+    : fillable
     ? [job.company, job.site].filter(Boolean).join(" · ") ||
-      (state.readable ? "No job details found on this page" : "Click Autofill to read this page")
+      (state.readable ? "No job details found on this page" : "Use Refresh to allow reading this page")
     : "Open a job's application form to autofill it."
   $("job-mark").textContent = (job.company || job.role || job.site || "?").trim().charAt(0).toUpperCase()
   $("btn-autofill").disabled = !fillable || state.running
@@ -285,7 +309,9 @@ function renderMatch() {
   const resume = currentResume()
   $("resume-edit").hidden = !resume
   $("resume-file").textContent = !resume
-    ? "Add a resume in IamCandidate to see how it matches each job."
+    ? state.skills.length
+      ? "Matching against your saved Skills."
+      : "Add a resume or skills in IamCandidate to see your match."
     : resume.documentId
       ? "Its file is attached when the form asks for a resume."
       : "No file saved with this resume, so you'll attach it on the form yourself."
@@ -298,8 +324,8 @@ function renderMatch() {
   if (!result) {
     const fillable = state.tab?.id && isHttpUrl(state.tab.url)
     $("match-empty").textContent = !state.readable && fillable
-      ? "IamCandidate can't read this page yet. Click Autofill once to allow it, and the score appears."
-      : text(state.job?.description).length >= 40
+      ? "Use Refresh to allow IamCandidate to read this page and calculate the score."
+      : text(state.job?.description)
         ? "This job doesn't name skills we can compare."
         : "No job description found here. Open the job posting (or scroll it into view) and press refresh."
     return
@@ -874,7 +900,13 @@ function scheduleRead() {
 function wireEvents() {
   $("tab-autofill").addEventListener("click", () => setTab("autofill"))
   $("tab-details").addEventListener("click", () => setTab("details"))
-  $("btn-refresh").addEventListener("click", () => (state.session ? readTab() : init()))
+  $("btn-refresh").addEventListener("click", async () => {
+    if (!state.session) return init()
+    if (!state.readable && isHttpUrl(state.tab?.url)) {
+      await chrome.permissions.request({ origins: [originPattern(state.tab.url)] }).catch(() => false)
+    }
+    return readTab()
+  })
 
   appliedField("workMode").replaceChildren(
     el("option", { value: "", textContent: "Choose…" }),

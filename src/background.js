@@ -17,10 +17,10 @@ import { getAutoFill, getSession, getSettings } from "./lib/storage.js"
  */
 
 /** Forms often render after the page loads, so it looks a few times. */
-const ATTEMPTS_MS = [1200, 3500, 8000]
+const RETRY_DELAYS_MS = [1200, 2300, 4500]
 const RESUME_CACHE_MS = 10 * 60 * 1000
 
-/** tabId → `{ url, timers, done, busy }` while waiting to fill. */
+/** tabId → the current page's pending autofill checks. */
 const pending = new Map()
 /** tabId → the URL already filled, so a page isn't filled twice. */
 const filled = new Map()
@@ -43,37 +43,36 @@ const sameHost = (a, b) => {
 }
 
 function cancel(tabId) {
-  for (const timer of pending.get(tabId)?.timers ?? []) clearTimeout(timer)
+  clearTimeout(pending.get(tabId)?.timer)
   pending.delete(tabId)
 }
 
 function schedule(tabId, url) {
-  if (!isHttpUrl(url) || filled.get(tabId) === url) return
+  if (!isHttpUrl(url) || filled.get(tabId) === url || pending.get(tabId)?.url === url) return
   cancel(tabId)
-  const entry = { url, done: false, busy: false, timers: [] }
-  entry.timers = ATTEMPTS_MS.map((ms) => setTimeout(() => void attempt(tabId, entry), ms))
+  const entry = { url, timer: setTimeout(() => void attempt(tabId, entry, 0), RETRY_DELAYS_MS[0]) }
   pending.set(tabId, entry)
 }
 
-async function attempt(tabId, entry) {
-  if (entry.done || entry.busy) return
-  entry.busy = true
+async function attempt(tabId, entry, index) {
+  if (pending.get(tabId) !== entry) return
+  let done = false
   try {
-    if (await autoFill(tabId, entry.url)) {
-      entry.done = true
-      cancel(tabId)
-    }
+    done = await autoFill(tabId, entry)
   } catch (error) {
     // Pages Chrome won't let us script, closed tabs…
     console.warn("IamCandidate: auto-fill skipped", error)
-  } finally {
-    entry.busy = false
   }
+  if (pending.get(tabId) !== entry) return
+  const delay = RETRY_DELAYS_MS[index + 1]
+  if (done || delay === undefined) cancel(tabId)
+  else entry.timer = setTimeout(() => void attempt(tabId, entry, index + 1), delay)
 }
 
 /** Resolves true when it's done with this page (filled, or not allowed to),
  * false when it found no application yet and should look again. */
-async function autoFill(tabId, url) {
+async function autoFill(tabId, entry) {
+  const { url } = entry
   if (!(await getAutoFill())) return true
   const [settings, session] = await Promise.all([getSettings(), getSession()])
   if (!session || (session.apiUrl && session.apiUrl !== settings.apiUrl)) return true
@@ -84,18 +83,21 @@ async function autoFill(tabId, url) {
 
   const userId = session.user?.id ?? session.user?.email
   const { details, answers } = await loadFillData(userId)
-  const target = { tabId, allFrames: true }
+  if (pending.get(tabId) !== entry) return true
 
   const probes = await chrome.scripting.executeScript({
-    target,
+    target: { tabId, allFrames: true },
     func: fillPage,
     args: [details, answers, undefined, undefined, { detectOnly: true }],
   })
-  if (!probes.some((r) => r?.result?.application)) return false
+  if (pending.get(tabId) !== entry) return true
+  const documentIds = probes.filter((r) => r.result?.application).map((r) => r.documentId)
+  if (!documentIds.length) return false
 
   const { file } = await cachedResume()
+  if (pending.get(tabId) !== entry) return true
   const results = await chrome.scripting.executeScript({
-    target,
+    target: { tabId, documentIds },
     func: fillPage,
     args: [
       details,
@@ -105,7 +107,9 @@ async function autoFill(tabId, url) {
       { onlyApplications: true },
     ],
   })
+  if (pending.get(tabId) !== entry) return true
   const fields = results.flatMap((r) => (r?.result?.fields ?? []).map((field) => ({ ...field, frameId: r.frameId })))
+  if (!fields.length) return false
   filled.set(tabId, url)
   await saveReport(tabId, url, fields, { auto: true })
   return true
@@ -125,7 +129,7 @@ async function cachedResume() {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
-  if (change.url) {
+  if (change.url || change.status === "loading") {
     cancel(tabId)
     filled.delete(tabId)
     void clearReport(tabId)
