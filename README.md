@@ -1,6 +1,24 @@
-# iamcandidate-extension
+<p align="center">
+  <img src="icons/icon128.png" alt="" width="84">
+</p>
 
-A Chrome (Manifest V3) extension for [IamCandidate](../iamcandidate-ui). Sign in with your IamCandidate account, then
+<h1 align="center">IamCandidate Browser Extension</h1>
+
+<p align="center">Capture jobs and referrals while you browse, then autofill applications from your IamCandidate profile.</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/browser-Chrome-19a799" alt="browser Chrome">
+  <img src="https://img.shields.io/badge/extension-Manifest_V3-4e74d6" alt="extension Manifest V3">
+  <img src="https://img.shields.io/badge/language-JavaScript-7857df" alt="language JavaScript">
+</p>
+
+<p align="center"><strong><a href="#install-developer-mode">Install in developer mode</a> &nbsp;·&nbsp; <a href="https://github.com/ganezhhq/iamcandidate">IamCandidate</a></strong></p>
+
+<p align="center">
+  <img src="store/screenshot-job.png" alt="IamCandidate browser extension capturing a job posting" width="840">
+</p>
+
+A Chrome (Manifest V3) extension for [IamCandidate](https://github.com/ganezhhq/iamcandidate-ui). Sign in with your IamCandidate account, then
 click the toolbar icon (or press **Alt+K**) while you're applying for a job or looking at
 someone's LinkedIn profile.
 
